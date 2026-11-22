@@ -165,6 +165,20 @@
   .stores .chip { text-align: left; border-radius: 12px; }
   .choice { margin-top: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 14px; }
   .choice-q { font-size: 15px; margin-bottom: 10px; }
+  .sum {
+    display: inline-block; margin-top: 4px; padding: 3px 9px; border-radius: 8px; font-size: 13px; font-weight: 700;
+    background: var(--warn-soft); color: var(--warn); font-variant-numeric: tabular-nums;
+  }
+  .live { margin-top: 12px; padding: 10px 12px; border-radius: 12px; background: var(--bg); font-size: 15px; text-align: left; min-height: 20px; }
+  .live i { color: var(--muted); }
+  .hrec { padding: 12px 0; border-top: 1px solid var(--line); }
+  .hrec:first-child { border-top: 0; }
+  .hhead { font-size: 14px; color: var(--muted); }
+  .hhead b { color: var(--ink); font-variant-numeric: tabular-nums; }
+  .hrec .heard { margin: 4px 0 6px; }
+  .hrow { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 3px 0; font-size: 15px; }
+  .hrow .hq { flex: none; font-weight: 700; font-variant-numeric: tabular-nums; text-align: right; }
+  .hrow .hq .sum { margin-top: 0; }
   .hidden { display: none !important; }
   .center { text-align: center; color: var(--muted); padding: 40px 0; }
 </style>
@@ -214,6 +228,7 @@
       </button>
       <div id="timer" class="timer"></div>
       <div id="hint" class="hint">Нажмите и назовите списание</div>
+      <div id="live" class="live hidden" aria-live="polite"></div>
     </div>
 
     <div id="result" class="card result hidden"></div>
@@ -228,6 +243,17 @@
         <div id="stockList"></div>
         <div id="stockNote" class="note hidden"></div>
         <button id="stockSave" class="btn" disabled>Сохранить</button>
+      </div>
+    </div>
+
+    <div id="histCard" class="card">
+      <div class="stock-head">
+        <div><b>История за смену</b><div id="histSub" class="stock-sub">Все записи списания по порядку</div></div>
+        <button id="histToggle" class="link">Открыть</button>
+      </div>
+      <div id="histBody" class="hidden" style="margin-top:12px">
+        <div id="histList"></div>
+        <div id="histNote" class="note hidden"></div>
       </div>
     </div>
 
@@ -270,10 +296,12 @@
   const ROUTES = {
     getMe: ['/api/me', ['id']],
     registerWorker: ['/api/register', ['id', 'code']],
-    sendVoice: ['/api/voice', ['id', 'audio']],
-    sendText: ['/api/voice', ['id', 'text']],
+    sendVoice: ['/api/voice', ['id', 'audio', 'rid']],
+    sendText: ['/api/voice', ['id', 'text', 'rid', 'source']],
     getStock: ['/api/stock', ['id']],
-    saveStock: ['/api/stock/save', ['id', 'items']]
+    saveStock: ['/api/stock/save', ['id', 'items']],
+    addStock: ['/api/stock/add', ['id', 'row', 'quantity']],
+    getHistory: ['/api/history', ['id']]
   };
   // Адрес скрипта Google Apps Script (развертывание «Веб-приложение»)
   const API_URL = 'https://script.google.com/macros/s/AKfycbxwUZqjBfAVChIKr7H89jjGEU1FaX4ups-Doyg_SELp7uVSmC1kIxznN6jCoFT3A_-LLQ/exec';
@@ -385,9 +413,126 @@
 
   mic.onclick = function () {
     if (busy) return;
+    if (srWanted) { stopSR(); return; }
     if (recorder && recorder.state === 'recording') { recorder.stop(); return; }
-    startRecording();
+    if (useSR()) startSR(); else startRecording();
   };
+
+  // У каждой записи свой номер: если ответ потерялся и запись отправлена повторно, сервер не прибавит её второй раз
+  function newRid() { return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10); }
+
+  // ---------- Распознавание речи в самом приложении ----------
+  // Телефон сам переводит речь в текст (Chrome, Safari) и показывает его прямо во время записи.
+  // На сервер уходит только текст — это быстрее, чем отправлять звук. Если телефон так не умеет
+  // или распознавание не сработало — приложение само переходит на запись звука, его разбирает Gemini.
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const SR_KEY = 'yablonka_sr_off';
+  let srOff = false;
+  try { srOff = localStorage.getItem(SR_KEY) === '1'; } catch (e) {}
+  let srRec = null, srWanted = false, srFinal = '', srSession = '', srInterim = '', srError = '', srDone = true, srGuard = null;
+  const SR_FATAL = { 'not-allowed': 1, 'service-not-allowed': 1, 'network': 1, 'audio-capture': 1, 'language-not-supported': 1 };
+  function useSR() { return !!SR && !srOff; }
+  function joinText() { return Array.prototype.filter.call(arguments, Boolean).map(function (x) { return String(x).trim(); }).filter(Boolean).join(' '); }
+  function live(finalText, interim) {
+    const el = $('live');
+    show(el, !!(finalText || interim));
+    el.innerHTML = esc(finalText || '') + (interim ? ' <i>' + esc(interim) + '</i>' : '');
+  }
+
+  function startSR() {
+    srWanted = true; srDone = false; srFinal = ''; srSession = ''; srInterim = ''; srError = '';
+    startedAt = Date.now();
+    setMic('rec');
+    live('', '');
+    $('timer').textContent = '0:00';
+    $('hint').textContent = 'Говорите… нажмите ещё раз, чтобы отправить';
+    tick = setInterval(function () {
+      const sec = (Date.now() - startedAt) / 1000;
+      $('timer').textContent = fmt(sec) + ' / ' + fmt(MAX_SECONDS);
+      if (sec >= MAX_SECONDS - 30) $('hint').textContent = 'Осталось ' + Math.max(0, Math.ceil(MAX_SECONDS - sec)) + ' сек — запись остановится сама';
+      if (sec >= MAX_SECONDS && srWanted) stopSR();
+    }, 250);
+    srStart();
+  }
+
+  function srStart() {
+    srRec = new SR();
+    srRec.lang = 'ru-RU';
+    srRec.continuous = true;
+    srRec.interimResults = true;
+    srRec.maxAlternatives = 1;
+    srSession = '';
+    srRec.onresult = function (e) {
+      let fin = '', inter = '';
+      for (let i = 0; i < e.results.length; i++) {
+        const t = String(e.results[i][0].transcript || '').trim();
+        if (!t) continue;
+        if (!e.results[i].isFinal) { inter = joinText(inter, t); continue; }
+        // На Android фраза иногда приходит повторно с продолжением («круассан» → «круассан два») — берём полную
+        if (fin && t.toLowerCase().indexOf(fin.toLowerCase()) === 0) fin = t;
+        else if (!fin || fin.toLowerCase().indexOf(t.toLowerCase()) < 0) fin = joinText(fin, t);
+      }
+      srSession = fin;
+      srInterim = inter;
+      live(joinText(srFinal, srSession), srInterim);
+    };
+    srRec.onerror = function (e) { srError = e.error || 'error'; };
+    srRec.onend = function () {
+      srFinal = joinText(srFinal, srSession, srInterim);
+      srSession = ''; srInterim = '';
+      // Телефон сам останавливает распознавание после паузы — продолжаем, пока продавец не нажал «стоп»
+      if (srWanted && !SR_FATAL[srError] && Date.now() - startedAt < MAX_SECONDS * 1000) {
+        srError = '';
+        try { srStart(); return; } catch (err) {}
+      }
+      finishSR();
+    };
+    srRec.start();
+  }
+
+  function stopSR() {
+    srWanted = false;
+    $('hint').textContent = 'Заканчиваю распознавание…';
+    try { srRec.stop(); } catch (e) { finishSR(); return; }
+    srGuard = setTimeout(finishSR, 4000);  // если телефон так и не закончил — отправляем то, что успели услышать
+  }
+
+  function finishSR() {
+    if (srDone) return;
+    srDone = true;
+    srWanted = false;
+    clearTimeout(srGuard);
+    clearInterval(tick);
+    const text = joinText(srFinal, srSession, srInterim);
+    if (!text) {
+      $('timer').textContent = '';
+      setMic('idle');
+      show($('live'), false);
+      if (srError === 'not-allowed') {
+        showError('Нет доступа к микрофону. Разрешите микрофон для этой страницы в настройках браузера и попробуйте снова.');
+        return;
+      }
+      if (SR_FATAL[srError]) {
+        // Распознавание в этом браузере недоступно — дальше записываем звук, его разберёт Gemini
+        srOff = true;
+        try { localStorage.setItem(SR_KEY, '1'); } catch (e) {}
+        $('hint').textContent = 'Распознавание в телефоне недоступно — нажмите ещё раз, запишу звук';
+        return;
+      }
+      $('hint').textContent = 'Не расслышал — нажмите и скажите ещё раз';
+      return;
+    }
+    live(text, '');
+    busy = true;
+    setMic('busy');
+    $('timer').textContent = '';
+    $('hint').textContent = 'Записываю в таблицу…';
+    lastSend = { fn: 'sendText', args: [text, newRid(), 'voice'] };
+    sendWithRetry(lastSend.fn, lastSend.args)
+      .then(showResult)
+      .catch(function (e) { showError(e.message); })
+      .then(done);
+  }
 
   function startRecording() {
     if (!navigator.mediaDevices || !window.MediaRecorder) {
@@ -431,7 +576,7 @@
     setMic('busy');
     $('hint').textContent = 'Распознаю и записываю в таблицу…';
     toWavBase64(blob)
-      .then(function (b64) { lastSend = { fn: 'sendVoice', payload: b64 }; return sendWithRetry('sendVoice', b64); })
+      .then(function (b64) { lastSend = { fn: 'sendVoice', args: [b64, newRid()] }; return sendWithRetry('sendVoice', lastSend.args); })
       .then(showResult)
       .catch(function (e) { showError(e.message); })
       .then(done);
@@ -441,11 +586,12 @@
   // Запись не теряем: один автоматический повтор через 5 секунд, дальше — кнопка «Отправить ещё раз».
   let lastSend = null;
   function transient(m) { return /GEMINI_BUSY|503|429|500|перегруж|high demand|unavailable|failed to fetch|networkerror|timeout|нет связи/i.test(String(m)); }
-  function sendWithRetry(fn, payload) {
-    return call(fn, ID, payload).catch(function (e) {
+  function sendWithRetry(fn, args) {
+    const go = function () { return call.apply(null, [fn, ID].concat(args)); };
+    return go().catch(function (e) {
       if (!transient(e.message)) throw e;
       $('hint').textContent = 'Сервис распознавания перегружен — пробую ещё раз…';
-      return new Promise(function (r) { setTimeout(r, 5000); }).then(function () { return call(fn, ID, payload); });
+      return new Promise(function (r) { setTimeout(r, 5000); }).then(go);
     });
   }
   function resend() {
@@ -453,7 +599,7 @@
     busy = true;
     setMic('busy');
     $('hint').textContent = 'Отправляю ещё раз…';
-    sendWithRetry(lastSend.fn, lastSend.payload)
+    sendWithRetry(lastSend.fn, lastSend.args)
       .then(function (r) { if (lastSend.fn === 'sendText') $('textInput').value = ''; showResult(r); })
       .catch(function (e) { showError(e.message); })
       .then(done);
@@ -461,6 +607,7 @@
 
   function done() {
     busy = false;
+    show($('live'), false);
     setMic('idle');
     $('timer').textContent = '';
     $('hint').textContent = 'Нажмите и назовите списание';
@@ -516,8 +663,8 @@
     busy = true;
     setMic('busy');
     $('hint').textContent = 'Записываю в таблицу…';
-    lastSend = { fn: 'sendText', payload: text };
-    sendWithRetry('sendText', text)
+    lastSend = { fn: 'sendText', args: [text, newRid(), 'text'] };
+    sendWithRetry('sendText', lastSend.args)
       .then(function (r) { $('textInput').value = ''; showResult(r); })
       .catch(function (e) { showError(e.message); })
       .then(done);
@@ -538,6 +685,7 @@
     html += '<div id="resBlock"' + (hasItems ? '' : ' class="hidden"') + '><div id="resList"></div>';
     if (r.sheet) html += '<div class="where">📍 ' + esc(r.sheet) + ' · ' + new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) + '</div>';
     if (r.editUntil) html += '<div class="where">✏️ Количество можно исправить до ' + esc(fmtUntil(r.editUntil)) + '</div>';
+    if (hasItems && r.items.some(isSum)) html += '<div class="where">➕ Повторы сложены — подсвечено</div>';
     html += '<div id="resNote" class="note hidden"></div><button id="resSave" class="btn" disabled>Сохранить</button></div>';
     if (hasChoices) html += '<div id="resQ"><h2 id="resQTitle" style="margin-top:18px"' + (hasItems ? '' : ' class="hidden"') + '>🤔 Нужно уточнить</h2><div id="resChoices"></div></div>';
     if (r.message) html += '<div class="note warn">' + esc(r.message) + '</div>';
@@ -549,12 +697,26 @@
     if (hasItems) renderResult(curItems);
     if (hasChoices) renderQuestions(r.choices);
     if (stockOpen) loadStock();
+    histRefresh();
   }
+
+  // Сложение: было в смене раньше и/или товар назван несколько раз → «2 (раньше) + 3 = 5 шт»
+  function isSum(it) { return (Number(it.prev) > 0) || (it.parts && it.parts.length > 1); }
+  function sumText(it) {
+    const terms = [];
+    if (Number(it.prev) > 0) terms.push(num(it.prev) + ' (раньше)');
+    (it.parts || []).forEach(function (q) { terms.push(num(q)); });
+    return terms.join(' + ') + ' = ' + num(it.quantity) + (it.unit ? ' ' + it.unit : '');
+  }
+  function num(x) { return String(x).replace('.', ','); }
 
   // Ответ на вопрос записан: товар — в общий список, вопрос убираем
   function questionDone(card, item) {
     card.remove();
     if (item) {
+      const had = curItems.filter(function (it) { return it.row === item.row; })[0];
+      if (had) item = { row: had.row, name: had.name, unit: had.unit, quantity: item.quantity, prev: had.prev, parts: (had.parts || [had.quantity]).concat([item.added]) };
+      else item = { row: item.row, name: item.name, unit: item.unit, quantity: item.quantity, prev: item.prev, parts: [item.added] };
       curItems = curItems.filter(function (it) { return it.row !== item.row; }).concat([item]);
       show($('resBlock'), true);
       $('resTitle').textContent = '✅ Списание записано';
@@ -656,10 +818,12 @@
         const v = val();
         save.disabled = true;
         save.textContent = 'Сохраняю…';
-        const t = total(v);
-        call('saveStock', ID, [{ row: sel.row, quantity: String(t) }]).then(function (r) {
-          questionDone(card, { row: sel.row, name: sel.name, unit: sel.unit, quantity: t });
+        // Прибавляем к уже списанному за смену на сервере: было + названное = стало
+        call('addStock', ID, sel.row, v).then(function (r) {
+          const a = r.added;
+          questionDone(card, { row: sel.row, name: sel.name, unit: sel.unit, quantity: a.quantity, prev: a.prev, added: a.added });
           if (stockOpen) setStock(r);
+          histRefresh();
         }).catch(function (e) {
           const n = document.createElement('div');
           n.className = 'note err';
@@ -705,7 +869,7 @@
       clearTimeout(timer);
       b.disabled = true;
       b.textContent = '…';
-      call('saveStock', ID, [{ row: it.row, quantity: '' }]).then(onDone).catch(function (e) {
+      call('saveStock', ID, [{ row: it.row, quantity: '' }]).then(function (r) { onDone(r); histRefresh(); }).catch(function (e) {
         b.disabled = false;
         b.classList.remove('arm');
         b.textContent = '✕';
@@ -724,7 +888,8 @@
     items.forEach(function (it) {
       const row = document.createElement('div');
       row.className = 'srow';
-      row.innerHTML = '<div><div class="nm">' + esc(it.name) + '</div><small>' + esc(it.unit || '') + '</small></div>';
+      row.innerHTML = '<div><div class="nm">' + esc(it.name) + '</div><small>' + esc(it.unit || '') + '</small>' +
+        (isSum(it) ? '<span class="sum">' + esc(sumText(it)) + '</span>' : '') + '</div>';
       const inp = document.createElement('input');
       inp.type = 'text';
       inp.inputMode = 'decimal';
@@ -753,7 +918,7 @@
     function upd() {
       const n = Object.keys(resEdits).length;
       $('resSave').disabled = !n;
-      $('resSave').textContent = n ? 'Сохранить (' + n + ')' : 'Сохранить';
+      $('resSave').textContent = 'Сохранить';
     }
     $('resSave').onclick = function () {
       const changes = Object.keys(resEdits).map(function (row) { return { row: +row, quantity: resEdits[row] }; });
@@ -772,6 +937,7 @@
         note.className = 'note ok';
         note.textContent = '✅ Исправлено';
         if (stockOpen) setStock(r);
+        histRefresh();
       }).catch(function (e) {
         const note = $('resNote');
         note.className = 'note err';
@@ -919,7 +1085,7 @@
   function updateSave() {
     const n = changedRows().length;
     $('stockSave').disabled = !n;
-    $('stockSave').textContent = n ? 'Сохранить (' + n + ')' : 'Сохранить';
+    $('stockSave').textContent = 'Сохранить';
   }
 
   $('stockSave').onclick = function () {
@@ -931,10 +1097,66 @@
     call('saveStock', ID, items)
       .then(function (r) {
         setStock(r);
+        histRefresh();
         stockNote('ok', '✅ Сохранено: ' + r.saved + ' ' + (r.saved === 1 ? 'товар' : (r.saved < 5 ? 'товара' : 'товаров')));
       })
       .catch(function (e) { stockNote('err', e.message); updateSave(); });
   };
+
+  // ---------- История за смену ----------
+  // Каждая запись (голосовое, текст, ответ на вопрос, исправление, удаление) — с временем и сложением
+  let histOpen = false;
+  const SRC_ICON = { 'голос': '🎤', 'текст': '⌨️', 'уточнение': '🤔', 'исправление': '✏️', 'удаление': '🗑' };
+
+  $('histToggle').onclick = function () {
+    histOpen = !histOpen;
+    show($('histBody'), histOpen);
+    $('histToggle').textContent = histOpen ? 'Скрыть' : 'Открыть';
+    if (histOpen) loadHistory(true);
+  };
+
+  function histRefresh() { if (histOpen) loadHistory(false); }
+
+  function loadHistory(spinner) {
+    const note = $('histNote');
+    show(note, false);
+    if (spinner) $('histList').innerHTML = '<div class="center" style="padding:16px 0">Загрузка…</div>';
+    return call('getHistory', ID).then(renderHistory).catch(function (e) {
+      $('histList').innerHTML = '';
+      note.className = 'note err';
+      note.textContent = e.message;
+      show(note, true);
+    });
+  }
+
+  function renderHistory(r) {
+    const recs = r.records || [];
+    $('histSub').textContent = (r.sheet ? r.sheet + ' · ' : '') + 'смена ' + fmtDay(r.shiftDay) + ' · записей: ' + recs.length;
+    const list = $('histList');
+    if (!recs.length) { list.innerHTML = '<div class="stock-sub" style="padding:8px 0">В эту смену записей пока нет.</div>'; return; }
+    list.innerHTML = recs.map(function (rec) {
+      let h = '<div class="hrec"><div class="hhead"><b>' + esc(rec.time) + '</b> · ' + (SRC_ICON[rec.source] || '') + ' ' + esc(rec.source) + '</div>';
+      if (rec.said) h += '<p class="heard">«' + esc(rec.said) + '»</p>';
+      rec.items.forEach(function (it) {
+        const u = it.unit ? ' ' + esc(it.unit) : '';
+        const had = it.prev !== '' && it.prev !== null && Number(it.prev) > 0;
+        let q;
+        if (rec.source === 'удаление') q = 'удалено' + (had ? ' (было ' + num(it.prev) + u + ')' : '');
+        else if (rec.source === 'исправление') q = (had ? num(it.prev) + ' → ' : '') + num(it.total) + u;
+        else if (had) q = '<span class="sum">' + num(it.prev) + ' + ' + num(it.delta) + ' = ' + num(it.total) + u + '</span>';
+        else q = '+' + num(it.delta) + u;
+        h += '<div class="hrow"><span>' + esc(it.name) + '</span><span class="hq">' + q + '</span></div>';
+      });
+      return h + '</div>';
+    }).join('');
+  }
+
+  function fmtDay(d) {
+    const m = String(d || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!m) return d || '';
+    const months = ['января','февраля','марта','апреля','мая','июня','июля','августа','сентября','октября','ноября','декабря'];
+    return (+m[3]) + ' ' + months[+m[2] - 1];
+  }
 
   // ---------- Старт ----------
   call('getMe', ID).then(function (r) {
