@@ -179,6 +179,16 @@
   .hrow { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; padding: 3px 0; font-size: 15px; }
   .hrow .hq { flex: none; font-weight: 700; font-variant-numeric: tabular-nums; text-align: right; }
   .hrow .hq .sum { margin-top: 0; }
+  .kinds { display: grid; gap: 10px; margin: 4px 0 8px; }
+  .kinds .kbtn {
+    font: inherit; font-weight: 700; font-size: 17px; padding: 16px; border-radius: 14px; cursor: pointer;
+    border: 1px solid var(--line); background: var(--bg); color: var(--ink);
+  }
+  .kinds .kbtn small { display: block; font-weight: 500; font-size: 13px; color: var(--muted); margin-top: 2px; }
+  .kinds .kbtn:active { background: var(--accent-soft); }
+  .kchips { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+  .kchips .chip { padding: 8px 12px; min-width: 0; font-size: 14px; }
+  .ktag { display: inline-block; padding: 2px 8px; border-radius: 6px; background: var(--accent-soft); color: var(--accent); font-size: 13px; font-weight: 700; }
   .hidden { display: none !important; }
   .center { text-align: center; color: var(--muted); padding: 40px 0; }
 </style>
@@ -228,6 +238,12 @@
       </button>
       <div id="timer" class="timer"></div>
       <div id="hint" class="hint">Нажмите и назовите списание</div>
+      <div id="kindPick" class="kinds hidden" role="group" aria-label="Статья списания">
+        <button type="button" class="kbtn" data-kind="srok">По сроку годности<small>товар не переходит на завтра</small></button>
+        <button type="button" class="kbtn" data-kind="brak">Брак</button>
+        <button type="button" class="kbtn" data-kind="brakerazh">Бракераж</button>
+        <button type="button" class="link" id="kindCancel" style="margin-top:4px">Отмена</button>
+      </div>
       <div id="live" class="live hidden" aria-live="polite"></div>
     </div>
 
@@ -239,6 +255,7 @@
         <button id="stockToggle" class="link">Открыть</button>
       </div>
       <div id="stockBody" class="hidden" style="margin-top:12px">
+        <div id="stockKinds" class="kchips" role="group" aria-label="Статья списания"></div>
         <input id="stockSearch" class="search" type="text" placeholder="Найти товар…" autocomplete="off">
         <div id="stockList"></div>
         <div id="stockNote" class="note hidden"></div>
@@ -260,6 +277,7 @@
     <div class="card">
       <details>
         <summary>или написать текстом</summary>
+        <div id="textKinds" class="kchips" role="group" aria-label="Статья списания" style="margin-top:12px"></div>
         <div class="text-row">
           <input id="textInput" type="text" placeholder="Синнабон 3, эклер с заварным 2">
           <button id="textBtn" class="btn">Отправить</button>
@@ -296,11 +314,11 @@
   const ROUTES = {
     getMe: ['/api/me', ['id']],
     registerWorker: ['/api/register', ['id', 'code']],
-    sendVoice: ['/api/voice', ['id', 'audio', 'rid']],
-    sendText: ['/api/voice', ['id', 'text', 'rid', 'source']],
-    getStock: ['/api/stock', ['id']],
-    saveStock: ['/api/stock/save', ['id', 'items']],
-    addStock: ['/api/stock/add', ['id', 'row', 'quantity']],
+    sendVoice: ['/api/voice', ['id', 'audio', 'rid', 'kind']],
+    sendText: ['/api/voice', ['id', 'text', 'rid', 'source', 'kind']],
+    getStock: ['/api/stock', ['id', 'kind']],
+    saveStock: ['/api/stock/save', ['id', 'items', 'kind']],
+    addStock: ['/api/stock/add', ['id', 'row', 'quantity', 'kind']],
     getHistory: ['/api/history', ['id']]
   };
   // Адрес скрипта Google Apps Script (развертывание «Веб-приложение»)
@@ -411,11 +429,42 @@
     return m + ':' + (s < 10 ? '0' : '') + s;
   }
 
+  // ---------- Статьи списания ----------
+  // Перед записью продавец выбирает статью: срок годности, брак или бракераж — каждая считается отдельно
+  const KINDS = { srok: 'Срок годности', brak: 'Брак', brakerazh: 'Бракераж' };
+  const KIND_DONE = { srok: 'Списание по сроку годности записано', brak: 'Брак записан', brakerazh: 'Бракераж записан' };
+  let recKind = 'srok';
+  function kindChips(box, get, set) {
+    box.innerHTML = '';
+    Object.keys(KINDS).forEach(function (k) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'chip';
+      b.textContent = KINDS[k];
+      b.setAttribute('aria-pressed', String(get() === k));
+      b.onclick = function () { set(k); box.querySelectorAll('button').forEach(function (x) { x.setAttribute('aria-pressed', String(x === b)); }); };
+      box.appendChild(b);
+    });
+  }
+  function showPicker(on) {
+    show($('kindPick'), on);
+    show(mic, !on);
+    $('hint').textContent = on ? 'Что списываем?' : 'Нажмите и назовите списание';
+  }
+  document.querySelectorAll('#kindPick .kbtn').forEach(function (b) {
+    b.onclick = function () {
+      recKind = b.getAttribute('data-kind');
+      showPicker(false);
+      if (useSR()) startSR(); else startRecording();
+    };
+  });
+  $('kindCancel').onclick = function () { showPicker(false); };
+
   mic.onclick = function () {
     if (busy) return;
     if (srWanted) { stopSR(); return; }
     if (recorder && recorder.state === 'recording') { recorder.stop(); return; }
-    if (useSR()) startSR(); else startRecording();
+    showPicker(true);
   };
 
   // У каждой записи свой номер: если ответ потерялся и запись отправлена повторно, сервер не прибавит её второй раз
@@ -445,7 +494,7 @@
     setMic('rec');
     live('', '');
     $('timer').textContent = '0:00';
-    $('hint').textContent = 'Говорите… нажмите ещё раз, чтобы отправить';
+    $('hint').textContent = KINDS[recKind] + ' · говорите… нажмите ещё раз, чтобы отправить';
     tick = setInterval(function () {
       const sec = (Date.now() - startedAt) / 1000;
       $('timer').textContent = fmt(sec) + ' / ' + fmt(MAX_SECONDS);
@@ -527,7 +576,7 @@
     setMic('busy');
     $('timer').textContent = '';
     $('hint').textContent = 'Записываю в таблицу…';
-    lastSend = { fn: 'sendText', args: [text, newRid(), 'voice'] };
+    lastSend = { fn: 'sendText', args: [text, newRid(), 'voice', recKind] };
     sendWithRetry(lastSend.fn, lastSend.args)
       .then(showResult)
       .catch(function (e) { showError(e.message); })
@@ -576,7 +625,7 @@
     setMic('busy');
     $('hint').textContent = 'Распознаю и записываю в таблицу…';
     toWavBase64(blob)
-      .then(function (b64) { lastSend = { fn: 'sendVoice', args: [b64, newRid()] }; return sendWithRetry('sendVoice', lastSend.args); })
+      .then(function (b64) { lastSend = { fn: 'sendVoice', args: [b64, newRid(), recKind] }; return sendWithRetry('sendVoice', lastSend.args); })
       .then(showResult)
       .catch(function (e) { showError(e.message); })
       .then(done);
@@ -657,13 +706,15 @@
   }
 
   // ---------- Текстом ----------
+  let textKind = 'srok';
+  kindChips($('textKinds'), function () { return textKind; }, function (k) { textKind = k; });
   $('textBtn').onclick = function () {
     const text = $('textInput').value.trim();
     if (!text || busy) return;
     busy = true;
     setMic('busy');
     $('hint').textContent = 'Записываю в таблицу…';
-    lastSend = { fn: 'sendText', args: [text, newRid(), 'text'] };
+    lastSend = { fn: 'sendText', args: [text, newRid(), 'text', textKind] };
     sendWithRetry('sendText', lastSend.args)
       .then(function (r) { $('textInput').value = ''; showResult(r); })
       .catch(function (e) { showError(e.message); })
@@ -676,11 +727,14 @@
   // Одна карточка результата: список записанного (можно поправить) + уточняющие вопросы.
   // Ответ на вопрос сразу переносит товар в общий список, а сам вопрос исчезает.
   let curItems = [];
+  let resKind = 'srok';
   function showResult(r) {
     const box = $('result');
+    resKind = KINDS[r.kind] ? r.kind : 'srok';
     const hasItems = !!(r.items && r.items.length);
     const hasChoices = !!(r.choices && r.choices.length);
-    let html = '<h2 id="resTitle">' + (hasItems ? '✅ Списание записано' : hasChoices ? '🤔 Нужно уточнить' : 'Ничего не записано') + '</h2>';
+    let html = '<h2 id="resTitle">' + (hasItems ? '✅ ' + KIND_DONE[resKind] : hasChoices ? '🤔 Нужно уточнить' : 'Ничего не записано') + '</h2>';
+    html += '<span class="ktag">' + esc(KINDS[resKind]) + '</span>';
     if (r.text) html += '<p class="heard">«' + esc(r.text) + '»</p>';
     html += '<div id="resBlock"' + (hasItems ? '' : ' class="hidden"') + '><div id="resList"></div>';
     if (r.sheet) html += '<div class="where">📍 ' + esc(r.sheet) + ' · ' + new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }) + '</div>';
@@ -692,11 +746,11 @@
     html += '<button class="link" id="fixBtn" style="margin-top:12px">Исправить или добавить вручную</button>';
     box.innerHTML = html;
     show(box, true);
-    $('fixBtn').onclick = function () { openStock(true); };
+    $('fixBtn').onclick = function () { stockKind = resKind; openStock(true); };
     curItems = hasItems ? r.items.slice() : [];
     if (hasItems) renderResult(curItems);
     if (hasChoices) renderQuestions(r.choices);
-    if (stockOpen) loadStock();
+    stockSync(r);
     histRefresh();
   }
 
@@ -704,11 +758,19 @@
   function isSum(it) { return (Number(it.prev) > 0) || (it.parts && it.parts.length > 1); }
   function sumText(it) {
     const terms = [];
-    if (Number(it.prev) > 0) terms.push(num(it.prev) + ' (раньше)');
-    (it.parts || []).forEach(function (q) { terms.push(num(q)); });
-    return terms.join(' + ') + ' = ' + num(it.quantity) + (it.unit ? ' ' + it.unit : '');
+    if (Number(it.prev) > 0) terms.push(qty(it.prev, it.unit) + ' (раньше)');
+    (it.parts || []).forEach(function (q) { terms.push(qty(q, it.unit)); });
+    return terms.join(' + ') + ' = ' + qty(it.quantity, it.unit);
   }
   function num(x) { return String(x).replace('.', ','); }
+  // Весовые и жидкие товары: меньше 1 кг (1 л) показываем в граммах (мл) — как сказал продавец: «200 г», а не «0,2 кг»
+  const SMALL = { 'кг': 'г', 'л': 'мл' };
+  function small(unit, q) { const u = String(unit || '').trim(); return SMALL[u] && q !== '' && q !== null && Math.abs(Number(q)) < 1 && Number(q) !== 0 ? SMALL[u] : ''; }
+  function qty(q, unit) {
+    const s = small(unit, q);
+    if (s) return num(Math.round(Number(q) * 1000)) + ' ' + s;
+    return num(q) + (unit ? ' ' + unit : '');
+  }
 
   // Ответ на вопрос записан: товар — в общий список, вопрос убираем
   function questionDone(card, item) {
@@ -719,7 +781,7 @@
       else item = { row: item.row, name: item.name, unit: item.unit, quantity: item.quantity, prev: item.prev, parts: [item.added] };
       curItems = curItems.filter(function (it) { return it.row !== item.row; }).concat([item]);
       show($('resBlock'), true);
-      $('resTitle').textContent = '✅ Списание записано';
+      $('resTitle').textContent = '✅ ' + KIND_DONE[resKind];
       renderResult(curItems);
     }
     const left = document.querySelectorAll('#resChoices .choice').length;
@@ -762,7 +824,7 @@
           b.onclick = function () {
             sel = o;
             list.querySelectorAll('button').forEach(function (x) { x.setAttribute('aria-pressed', String(x === b)); });
-            unitEl.textContent = o.unit || '';
+            unitEl.textContent = unitTxt();
             upd();
           };
           list.appendChild(b);
@@ -781,7 +843,11 @@
       inp.value = String(ch.quantity);
       inp.setAttribute('aria-label', 'Количество');
       const unitEl = document.createElement('span');
-      unitEl.textContent = sel ? (sel.unit || '') : '';
+      // Сказано «200 грамм», а товар в кг — вводим в граммах, на сервер уходит 0,2
+      const saidSmall = /^(г|гр|грамм|мл|миллилитр)/i.test(String(ch.saidUnit || '').trim());
+      function inSmall() { return !!(sel && saidSmall && SMALL[String(sel.unit || '').trim()]); }
+      function unitTxt() { return sel ? (inSmall() ? SMALL[String(sel.unit).trim()] : (sel.unit || '')) : ''; }
+      unitEl.textContent = unitTxt();
       right.appendChild(inp);
       right.appendChild(unitEl);
       form.appendChild(right);
@@ -800,14 +866,14 @@
       // Товар уже есть в этой записи — ответ прибавляем к нему (повторные упоминания складываются)
       function prevQty() {
         const p = sel && curItems.filter(function (it) { return it.row === sel.row; })[0];
-        return p ? Number(p.quantity) || 0 : 0;
+        return p ? (Number(p.quantity) || 0) * (inSmall() ? 1000 : 1) : 0;
       }
       function total(v) { return Math.round((prevQty() + Number(v)) * 1000) / 1000; }
       function upd() {
         const v = val();
         save.disabled = !sel || v === '' || !isFinite(Number(v));
         if (!sel) { save.textContent = 'Выберите товар'; return; }
-        const u = sel.unit ? ' ' + sel.unit : '';
+        const u = unitTxt() ? ' ' + unitTxt() : '';
         save.textContent = prevQty() && v !== '' && isFinite(Number(v))
           ? 'Записать: +' + v + u + ' (всего ' + total(v) + u + ')'
           : 'Записать: ' + (v || '…') + u;
@@ -819,10 +885,11 @@
         save.disabled = true;
         save.textContent = 'Сохраняю…';
         // Прибавляем к уже списанному за смену на сервере: было + названное = стало
-        call('addStock', ID, sel.row, v).then(function (r) {
+        const sendV = inSmall() ? String(Math.round(Number(v)) / 1000) : v;
+        call('addStock', ID, sel.row, sendV, resKind).then(function (r) {
           const a = r.added;
           questionDone(card, { row: sel.row, name: sel.name, unit: sel.unit, quantity: a.quantity, prev: a.prev, added: a.added });
-          if (stockOpen) setStock(r);
+          stockSync(r);
           histRefresh();
         }).catch(function (e) {
           const n = document.createElement('div');
@@ -852,7 +919,7 @@
   }
 
   // Кнопка удаления позиции из списания смены: первое нажатие — «Удалить?», второе — удаляет
-  function delButton(it, onDone, onErr) {
+  function delButton(it, onDone, onErr, kind) {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'del';
@@ -869,7 +936,7 @@
       clearTimeout(timer);
       b.disabled = true;
       b.textContent = '…';
-      call('saveStock', ID, [{ row: it.row, quantity: '' }]).then(function (r) { onDone(r); histRefresh(); }).catch(function (e) {
+      call('saveStock', ID, [{ row: it.row, quantity: '' }], kind || 'srok').then(function (r) { onDone(r); histRefresh(); }).catch(function (e) {
         b.disabled = false;
         b.classList.remove('arm');
         b.textContent = '✕';
@@ -888,17 +955,21 @@
     items.forEach(function (it) {
       const row = document.createElement('div');
       row.className = 'srow';
-      row.innerHTML = '<div><div class="nm">' + esc(it.name) + '</div><small>' + esc(it.unit || '') + '</small>' +
+      // Меньше 1 кг / 1 л — поле в граммах / миллилитрах
+      const sm = small(it.unit, it.quantity);
+      const shown = sm ? String(Math.round(Number(it.quantity) * 1000)) : String(it.quantity);
+      row.innerHTML = '<div><div class="nm">' + esc(it.name) + '</div><small>' + esc(sm || it.unit || '') + '</small>' +
         (isSum(it) ? '<span class="sum">' + esc(sumText(it)) + '</span>' : '') + '</div>';
       const inp = document.createElement('input');
       inp.type = 'text';
       inp.inputMode = 'decimal';
-      inp.value = String(it.quantity);
+      inp.value = shown;
       inp.setAttribute('aria-label', 'Списание: ' + it.name);
       inp.addEventListener('input', function () {
         inp.value = inp.value.replace(/[^0-9.,]/g, '');
-        if (inp.value.trim() === String(it.quantity)) delete resEdits[it.row];
-        else resEdits[it.row] = inp.value.trim();
+        const v = inp.value.trim();
+        if (v === shown) delete resEdits[it.row];
+        else resEdits[it.row] = sm && v !== '' ? String(Math.round(Number(v.replace(',', '.'))) / 1000) : v;
         inp.classList.toggle('changed', resEdits[it.row] !== undefined);
         upd();
       });
@@ -910,8 +981,8 @@
         const note = $('resNote');
         note.className = 'note ok';
         note.textContent = '🗑 Удалено: ' + it.name;
-        if (stockOpen) setStock(r);
-      }, function (m) { const note = $('resNote'); note.className = 'note err'; note.textContent = m; }));
+        stockSync(r);
+      }, function (m) { const note = $('resNote'); note.className = 'note err'; note.textContent = m; }, resKind));
       row.appendChild(ctl);
       list.appendChild(row);
     });
@@ -925,7 +996,7 @@
       if (!changes.length) return;
       $('resSave').disabled = true;
       $('resSave').textContent = 'Сохраняю…';
-      call('saveStock', ID, changes).then(function (r) {
+      call('saveStock', ID, changes, resKind).then(function (r) {
         const byRow = {};
         (r.items || []).forEach(function (i) { byRow[i.row] = i; });
         const fresh = items.map(function (it) {
@@ -936,7 +1007,7 @@
         const note = $('resNote');
         note.className = 'note ok';
         note.textContent = '✅ Исправлено';
-        if (stockOpen) setStock(r);
+        stockSync(r);
         histRefresh();
       }).catch(function (e) {
         const note = $('resNote');
@@ -969,13 +1040,24 @@
   // ---------- Изменить списание ----------
   // Без поиска показываются товары, где уже есть списание; поиск находит любой товар точки.
   let stockOpen = false;
+  let stockKind = 'srok';
   let allItems = [];
   let edits = {};        // row → новое значение
   let sheetName = '';
   const MAX_SHOWN = 40;
 
+  function stockKindChips() {
+    kindChips($('stockKinds'), function () { return stockKind; }, function (k) { stockKind = k; loadStock(); });
+  }
+  // Ответ сервера по статье, которая сейчас открыта в «Изменить списание», — показываем сразу, иначе перечитываем
+  function stockSync(r) {
+    if (!stockOpen) return;
+    if (r && r.items && (r.kind || 'srok') === stockKind) setStock(r); else loadStock();
+  }
+
   function openStock(scroll) {
     stockOpen = true;
+    stockKindChips();
     show($('stockBody'), true);
     $('stockToggle').textContent = 'Скрыть';
     loadStock();
@@ -1000,7 +1082,7 @@
   function loadStock() {
     $('stockList').innerHTML = '<div class="center" style="padding:16px 0">Загрузка…</div>';
     stockNote('', '');
-    return call('getStock', ID).then(setStock).catch(function (e) {
+    return call('getStock', ID, stockKind).then(setStock).catch(function (e) {
       $('stockList').innerHTML = '';
       stockNote('err', e.message);
     });
@@ -1010,7 +1092,7 @@
     allItems = r.items || [];
     sheetName = r.sheet || '';
     edits = {};
-    $('stockSub').textContent = (sheetName ? sheetName + ' · ' : '') + (r.editUntil ? 'списание этой смены, можно менять до ' + fmtUntil(r.editUntil) : 'исправьте или добавьте вручную');
+    $('stockSub').textContent = (sheetName ? sheetName + ' · ' : '') + KINDS[stockKind].toLowerCase() + ' · ' + (r.editUntil ? 'эта смена, можно менять до ' + fmtUntil(r.editUntil) : 'исправьте или добавьте вручную');
     renderStock();
   }
 
@@ -1036,7 +1118,7 @@
     rows.slice(0, MAX_SHOWN).forEach(function (it) {
       const row = document.createElement('div');
       row.className = 'srow';
-      const meta = [it.unit, it.updated, it.by].filter(Boolean).join(' · ');
+      const meta = [it.unit, it.quantity !== '' && small(it.unit, it.quantity) ? qty(it.quantity, it.unit) : '', it.updated, it.by].filter(Boolean).join(' · ');
       row.innerHTML = '<div><div class="nm">' + esc(it.name) + '</div><small>' + esc(meta) + '</small></div>';
       const inp = document.createElement('input');
       inp.type = 'text';
@@ -1059,8 +1141,8 @@
         ctl.appendChild(delButton(it, function (r) {
           setStock(r);
           stockNote('ok', '🗑 Удалено: ' + it.name);
-          if (curItems.some(function (x) { return x.row === it.row; }) && $('resList')) renderResult(curItems.filter(function (x) { return x.row !== it.row; }));
-        }, function (m) { stockNote('err', m); }));
+          if (stockKind === resKind && curItems.some(function (x) { return x.row === it.row; }) && $('resList')) renderResult(curItems.filter(function (x) { return x.row !== it.row; }));
+        }, function (m) { stockNote('err', m); }, stockKind));
       }
       row.appendChild(ctl);
       list.appendChild(row);
@@ -1094,7 +1176,7 @@
     const btn = $('stockSave');
     btn.disabled = true;
     btn.textContent = 'Сохраняю…';
-    call('saveStock', ID, items)
+    call('saveStock', ID, items, stockKind)
       .then(function (r) {
         setStock(r);
         histRefresh();
@@ -1135,16 +1217,17 @@
     const list = $('histList');
     if (!recs.length) { list.innerHTML = '<div class="stock-sub" style="padding:8px 0">В эту смену записей пока нет.</div>'; return; }
     list.innerHTML = recs.map(function (rec) {
-      let h = '<div class="hrec"><div class="hhead"><b>' + esc(rec.time) + '</b> · ' + (SRC_ICON[rec.source] || '') + ' ' + esc(rec.source) + '</div>';
+      let h = '<div class="hrec"><div class="hhead"><b>' + esc(rec.time) + '</b> · ' + (SRC_ICON[rec.source] || '') + ' ' + esc(rec.source) +
+        ' · <span class="ktag">' + esc(KINDS[rec.kind] || KINDS.srok) + '</span></div>';
       if (rec.said) h += '<p class="heard">«' + esc(rec.said) + '»</p>';
       rec.items.forEach(function (it) {
-        const u = it.unit ? ' ' + esc(it.unit) : '';
+        const Q = function (x) { return esc(qty(x, it.unit)); };
         const had = it.prev !== '' && it.prev !== null && Number(it.prev) > 0;
         let q;
-        if (rec.source === 'удаление') q = 'удалено' + (had ? ' (было ' + num(it.prev) + u + ')' : '');
-        else if (rec.source === 'исправление') q = (had ? num(it.prev) + ' → ' : '') + num(it.total) + u;
-        else if (had) q = '<span class="sum">' + num(it.prev) + ' + ' + num(it.delta) + ' = ' + num(it.total) + u + '</span>';
-        else q = '+' + num(it.delta) + u;
+        if (rec.source === 'удаление') q = 'удалено' + (had ? ' (было ' + Q(it.prev) + ')' : '');
+        else if (rec.source === 'исправление') q = (had ? Q(it.prev) + ' → ' : '') + Q(it.total);
+        else if (had) q = '<span class="sum">' + Q(it.prev) + ' + ' + Q(it.delta) + ' = ' + Q(it.total) + '</span>';
+        else q = '+' + Q(it.delta);
         h += '<div class="hrow"><span>' + esc(it.name) + '</span><span class="hq">' + q + '</span></div>';
       });
       return h + '</div>';
